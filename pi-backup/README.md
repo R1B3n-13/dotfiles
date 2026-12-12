@@ -123,7 +123,7 @@ Neither subagent belongs to one mode — both are spawnable from any session, an
 - **`reviewer`** — code-only static reviewer. Tools: `read`, `lsp_diagnostics`, `anchor_grep`, `ast_grep`, `bash` (for running tests). Strict verdict format (APPROVE/FIX with reasons). QA mode's default review path; equally usable for a second opinion anywhere.
 - **`browser-probe`** — live-browser probe. Tools: `agent_browser`, `agent_browser_qa`, `agent_browser_action`, `read`, `bash`. Assert-first browser verification (text/selector/console); screenshots file-first and only for visual steps or failure evidence. QA mode's live-verification path; plan mode's on-demand live-page reader.
 
-#### Academic mode (🔬) — literature research pipeline
+#### Academic mode (🎓) — literature research pipeline
 
 `/mode academic` appends the research discipline and exposes the `research` tool — the ONLY mode with either. The tool wraps the pipeline CLI (`pipeline.py`: search / screen / extract / table / download / set-aa / index / recall / ideas / novelty / report / export-bibtex / failures) with an allowlist, per-command timeouts (index 15 min), 30KB output cap, and execFile (no shell). The agent does the LLM steps between commands per the workflow (screening/extraction via read-only subagent fan-out, grounding rules, AA-fallback browser flow — one batch call max 3/run). Pipeline ships with pi at `~/.pi/agent/research-pipeline` — scripts, **`papers.db`** (the corpus: papers, chunks, runs, failure audit), **`pdfs/`** (downloaded fulltexts), **`report_run*.md`**, **`.env`** AND **`env.example`** are all carried by backup and restored by install.sh. Dir resolution: `$RESEARCH_PIPELINE_DIR` → shipped → ask.
 
@@ -156,7 +156,7 @@ pi-backup/
 |   ├── pi-blackhole/pi-blackhole-config.json ← pi-blackhole extension config
 │   ├── orchestrator-workflow.md, plan-workflow.md,
 │   │   qa-workflow.md                        ← mode workflow files (appended by /mode)
-│   │   academic-workflow.md                  ← literature-research pipeline discipline (🔬 mode)
+│   │   academic-workflow.md                  ← literature-research pipeline discipline (🎓 mode)
 │   ├── GIT_PACKAGES.txt                      ← git package manifest
 │   └── npm/package.json                      ← npm package manifest
 │   ├── mcp-adapter.json, caveman.json,

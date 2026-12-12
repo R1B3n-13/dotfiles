@@ -1682,7 +1682,7 @@ const MODES: Record<string, { icon: string; label: string; file: string }> = {
 	// plan/qa icons: 📋 / 🔍
 	plan: { icon: "📋", label: "plan", file: "plan-workflow.md" },
 	qa: { icon: "🔍", label: "qa", file: "qa-workflow.md" },
-	academic: { icon: "🔬", label: "academic", file: "academic-workflow.md" },
+	academic: { icon: "🎓", label: "academic", file: "academic-workflow.md" },
 };
 
 /** Skills kept visible per mode; the catalog is cheap (~1.2k tokens) but a
@@ -1982,7 +1982,7 @@ function registerOrchestratorMode(pi: ExtensionAPI): void {
 	if (IS_SUBAGENT_PROCESS) return; // child sessions never get this
 
 	pi.registerCommand("mode", {
-		description: "Set workflow mode: /mode orchestrator|plan|qa|off (no arg = show current)",
+		description: `Set workflow mode: /mode ${Object.keys(MODES).join("|")}|off (no arg = show current)`,
 		handler: async (args, ctx) => {
 			const name = args.trim().toLowerCase();
 			if (!name) {
