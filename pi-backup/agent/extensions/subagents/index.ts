@@ -1911,8 +1911,9 @@ function registerResearchTool(pi: ExtensionAPI): void {
 		label: "Research Pipeline",
 		description:
 			"Run a literature-research pipeline command (academic mode). " +
-			"Commands: search, export-screen, apply-screen, export-extract, apply-extract, table, download, set-aa, index, recall, export-ideas, apply-ideas, export-novelty, apply-novelty, report, failures. " +
-			"Pass file arguments as bare paths relative to the pipeline dir (the tool runs there). " +
+			"Commands: search, export-screen, apply-screen, export-extract, apply-extract, table, download, set-aa, index, recall, export-ideas, apply-ideas, export-novelty, apply-novelty, report, export-bibtex, set-read, failures. " +
+			"Each `args` item is ONE argv token. For `search`, pass ONE OR MORE full query strings as positionals — each becomes its own run (the workflow's query variants go in one call) — then flags. Example: args: [\"prompt injection benchmark\", \"agent security evaluation\", \"--limit\", \"30\"]. " +
+			"File arguments are bare paths relative to the SESSION working directory (PDFs/reports land in research/ there). " +
 			"Output is stdout (JSON for export-* commands), truncated at ~30KB; on failure, check `research failures --component <command>`. " +
 			"Follow the academic-workflow discipline for the LLM steps between commands.",
 		promptSnippet: "Run the literature-research pipeline CLI (academic mode only).",

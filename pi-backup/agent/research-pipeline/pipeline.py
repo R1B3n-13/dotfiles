@@ -11,15 +11,17 @@ import search
 
 
 def cmd_search(args):
-    conn = db.connect()
-    cur = conn.execute("INSERT INTO runs(query, started_at, notes) VALUES (?,?,?)",
-                       (args.query, db.now(), args.notes or ""))
-    run_id = cur.lastrowid
-    added, dup = search.run_search(conn, args.query, args.limit, args.providers, run_id)
-    print(f"run {run_id}: query={args.query!r} providers={args.providers}")
-    print(f"  added={added} duplicates={dup}")
-    n = conn.execute("SELECT COUNT(*) c FROM papers").fetchone()["c"]
-    print(f"  total papers in db: {n}")
+    # One run per query — the workflow's "2-3 query variants" is one call.
+    for query in args.queries:
+        conn = db.connect()
+        cur = conn.execute("INSERT INTO runs(query, started_at, notes) VALUES (?,?,?)",
+                           (query, db.now(), args.notes or ""))
+        run_id = cur.lastrowid
+        added, dup = search.run_search(conn, query, args.limit, args.providers, run_id)
+        print(f"run {run_id}: query={query!r} providers={args.providers}")
+        print(f"  added={added} duplicates={dup}")
+        n = conn.execute("SELECT COUNT(*) c FROM papers").fetchone()["c"]
+        print(f"  total papers in db: {n}")
 
 
 def _dump(rows):
@@ -466,7 +468,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("search"); s.add_argument("query"); s.add_argument(
+    s = sub.add_parser("search"); s.add_argument("queries", nargs="+", metavar="QUERY"); s.add_argument(
         "--limit", type=int, default=30); s.add_argument(
         "--providers", nargs="+", default=["arxiv", "openalex"]); s.add_argument(
         "--notes", default="")

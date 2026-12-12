@@ -20,15 +20,16 @@ Back up `<project>/research/papers.db` yourself after heavy sessions
 3. else ask the user for the directory containing `pipeline.py`
 
 All commands run through the `research` tool (available only in this mode):
-`research { command: "search", args: ["<query>", "--limit", "30"] }`.
-Run 2–3 query variants for coverage (synonyms, adjacent terms). Dedup is
+`research { command: "search", args: ["<query 1>", "<query 2>", "--limit", "30"] }` —
+each positional is a full query string and gets its own run, so the 2–3
+coverage variants (synonyms, adjacent terms) go in ONE call. Dedup is
 automatic (DOI / arXiv-id / title). If the user names seed papers, note them
 for citation chaining. Providers: arXiv + OpenAlex only; polite pool via
 `RESEARCH_EMAIL` in the pipeline's own `.env`.
 
 ## The nine steps
 
-1. **Search** — `research search "<query>" --limit 30`
+1. **Search** — `research search "<query 1>" "<query 2>" --limit 30`
 2. **Screen (LLM, parallel subagents)** — `research export-screen` returns the
    unprocessed list as JSON. Chunk it; give each subagent the user's topic and
    its slice; each paper gets `relevance` 0–10, `kept` true/false, `reason`
