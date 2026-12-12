@@ -51,39 +51,21 @@ for (const pkgName of ["pi-lsp-adapter", "pi-smart-fetch"]) {
 }
 
 
-// 4. pi-permission-system: session-scoped yolo. The gate runner's only yolo
-// reader prefers PI_SESSION_YOLO (set per-session by the subagents extension)
-// over the shared config file, so concurrent sessions keep independent gate
-// policies. Only the child fallback path (env unset) ever consults the file.
+
+// 3. pi-permission-system v51+: expose the session's AutoApproval instance on
+// globalThis so the subagents extension's /gate auto can drive auto-approve
+// (v51 retired file/env yoloMode entirely: in-memory, per session, ADR 0016).
+// Guarded exact-match; skipped silently when upstream moves the code.
 {
 	const idxPath = path.join(nm, "@gotgenes", "pi-permission-system", "src", "index.ts");
 	try {
 		let t = fs.readFileSync(idxPath, "utf8");
-		const orig = "const isYoloEnabled = (): boolean => isYoloModeEnabled(configStore.current());";
-		const patched = "const isYoloEnabled = (): boolean => { const v = process.env.PI_SESSION_YOLO; return v === \"1\" ? true : v === \"0\" ? false : isYoloModeEnabled(configStore.current()); }; // [subagents-fixup] per-session gate yolo via env";
-		if (t.includes(patched)) {
-			// already patched
-		} else if (t.includes(orig)) {
-			t = t.replace(orig, patched);
+		const orig = "  const permissionsService: PermissionsService = new LocalPermissionsService(";
+		const marker = "[subagents-fixup] expose auto-approval";
+		if (!t.includes(marker) && t.includes(orig)) {
+			t = t.replace(orig,
+				"  (globalThis as any).__piAutoApprove = autoApproval; // " + marker + "\n" + orig);
 			fs.writeFileSync(idxPath, t);
-		}
-	} catch {}
-}
-// 3. pi-permission-system: silence its own "yolo" footer slot — our mode
-// footer already shows the resulting policy (normal.auto etc.), and their
-// slot re-renders on every turn prep, duplicating it. Patch is tolerant:
-// only applied when the exact code is present.
-{
-	const statusPath = path.join(nm, "@gotgenes", "pi-permission-system", "src", "config", "status.ts");
-	try {
-		let t = fs.readFileSync(statusPath, "utf8");
-		const orig = "return isYoloModeEnabled(config)\n    ? PERMISSION_SYSTEM_YOLO_STATUS_VALUE\n    : undefined;";
-		const patched = "return undefined; // [subagents-fixup] yolo footer slot disabled — mode slot shows the policy";
-		if (t.includes(patched)) {
-			// already patched
-		} else if (t.includes(orig)) {
-			t = t.replace(orig, patched);
-			fs.writeFileSync(statusPath, t);
 		}
 	} catch {}
 }

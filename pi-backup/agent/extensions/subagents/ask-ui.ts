@@ -981,7 +981,7 @@ class WrappedSingleSelectList implements Component {
       let lines: string[];
       if (mdTheme) {
          const mdComponent = new Markdown(md.trim(), 0, 0, mdTheme);
-         lines = mdComponent.render(width);
+         lines = [...mdComponent.render(width)];
       } else {
          lines = [];
          for (const line of wrapTextWithAnsi(md.trim(), Math.max(10, width))) {
@@ -1286,7 +1286,7 @@ class AskComponent extends Container {
       if (maxLines === 2) return [this.renderTopBorder(width), this.renderBottomBorder(width)];
 
       const bodyCapacity = Math.max(0, maxLines - 2);
-      let helpFullLines = this.helpText.render(innerWidth);
+      let helpFullLines = [...this.helpText.render(innerWidth)];
       const questionLines = this.buildQuestionLines(innerWidth);
       const fullContextLines = this.buildFullContextLines(innerWidth);
       const shouldCollapse = this.displayMode === "inline"
@@ -1300,7 +1300,7 @@ class AskComponent extends Container {
             )
             : this.contextIsCollapsible;
       this.setContextIsCollapsible(shouldCollapse);
-      helpFullLines = this.helpText.render(innerWidth);
+      helpFullLines = [...this.helpText.render(innerWidth)];
       const promptLines = this.buildPromptLines(innerWidth, fullContextLines);
       const helpBudget = this.getOverlayHelpBudget(bodyCapacity, helpFullLines.length);
       const contentRows = Math.max(0, bodyCapacity - helpBudget);
@@ -1361,12 +1361,12 @@ class AskComponent extends Container {
    }
 
    private buildQuestionLines(width: number): string[] {
-      return this.questionText.render(width);
+      return [...this.questionText.render(width)];
    }
 
    private buildFullContextLines(width: number): string[] {
       if (!this.contextComponent) return [];
-      return this.contextComponent.render(width);
+      return [...this.contextComponent.render(width)];
    }
 
    private setContextIsCollapsible(value: boolean): void {
@@ -1450,7 +1450,7 @@ class AskComponent extends Container {
          } else {
             this.ensureSingleSelectList().setMaxVisibleRows(Math.max(1, safeBudget));
          }
-         return this.limitLines(this.modeContainer.render(width), safeBudget, width, true);
+         return this.limitLines([...this.modeContainer.render(width)], safeBudget, width, true);
       }
 
       return this.renderEditorModeLines(width, safeBudget);

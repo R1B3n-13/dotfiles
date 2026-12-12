@@ -19,6 +19,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { TuiMainScreen } from "@earendil-works/pi-tui";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -606,6 +607,9 @@ async function launchSubagent(
 	// -a: project trust is inherited from this (trusted) process — without it
 	// the child would silently skip project-local extensions in RPC mode.
 	const args: string[] = ["-a", "--mode", "rpc", "--session", subagentSessionFile];
+	// Gate auto means auto everywhere: the child's own permission-system
+	// applies the launch flag to its own and forwarded asks at session start.
+	if (gatePolicy === "auto") args.push("--auto-approve");
 	if (effectiveModel) {
 		const suffix = effectiveThinking && !effectiveModel.includes(":") ? `:${effectiveThinking}` : "";
 		args.push("--model", `${effectiveModel}${suffix}`);
@@ -782,7 +786,7 @@ function finishRunningSubagent(running: RunningSubagent): void {
 		const stats = existsSync(running.sessionFile) ? summarizeSessionStats(running.sessionFile) : null;
 		const sessionId = existsSync(running.sessionFile) ? getSessionId(running.sessionFile) : null;
 
-		runningSubagents.delete(running.id);
+				runningSubagents.delete(running.id);
 		updateWidget();
 
 		const result: SubagentResult = {
@@ -1407,8 +1411,163 @@ function createChildRoleHandlers(pi: ExtensionAPI): void {
 
 // ── Extension entry ──────────────────────────────────────────────────────────
 
+
+// ── TUI repaint shim (inline): viewport-preserving redraw ───────────────────
+// pi-tui's fullRender(true) wipes terminal scrollback whenever a changed line
+// sits above the viewport (streaming rewrap / steer reflow / ribbon collapse) —
+// reads as a flash + lost history, worst with the zoomed ribbon. Fix = wrap
+// terminal.write on the renderer instance: pi frames full redraws in
+// synchronized-output markers; a frame containing the wipe sequence is just
+// L0\r\nL1... painted from home, so we rewrite it to paint only the LAST
+// `rows` lines. Bookkeeping (hardwareCursorRow / previousViewportTop) already
+// assumes that exact paint. Kitty-image frames are passed through untouched.
+// PI_REPAINT_SHIM=0 disables. Delete when pi handles scrollback redraws.
+const REPAINT_SYNC_START = "\x1b[?2026h";
+const REPAINT_SYNC_END = "\x1b[?2026l";
+const REPAINT_WIPE = "\x1b[2J\x1b[H\x1b[3J";
+
+function installRepaintShim(TuiMainScreenCtor: any): void {
+	if (!TuiMainScreenCtor?.prototype) return;
+	const proto = TuiMainScreenCtor.prototype;
+	if (typeof proto.doRender !== "function") return;
+	if ((proto as any).__repaintShim) return;
+	const origDoRender = proto.doRender;
+	proto.doRender = function (this: any, ...args: unknown[]) {
+		const term = this.terminal;
+		if (term && !term.__repaintShim) installRepaintShimOnTerminal(term);
+		return origDoRender.apply(this, args);
+	};
+	(proto as any).__repaintShim = true;
+}
+
+function installRepaintShimOnTerminal(term: any): void {
+	(term as any).__repaintShim = true;
+	const write = term.write.bind(term);
+	const shim: RepaintShim = { write, mode: "plain" as const, tail: "", ring: [], cur: "" };
+	term.write = (data: string) => write(transformRepaintChunks(shim, String(data), term));
+}
+
+/**
+ * Streaming transformer. Design rule: NEVER hold back bytes that are not part
+ * of a wipe frame — keystroke echo travels through the same write() path, and
+ * buffering it between sync markers delays every keystroke until the next
+ * frame close (the "input freezes until I press another key" bug).
+ *
+ * Modes:
+ * - plain: passthrough; on SYNC_START switch to scan mode.
+ * - scan:  stream bytes through IMMEDIATELY while scanning for the wipe
+ *          sequence (keeping a small tail across chunk boundaries). Differential
+ *          frames therefore have ZERO added latency.
+ * - clip:  entered only once a wipe is seen inside an open frame; from there
+ *          hold lines in a rolling window and, at SYNC_END, paint only the
+ *          last `rows` lines from home with per-row clears.
+ */
+interface RepaintShim {
+	write: (data: string) => void;
+	mode: "plain" | "scan" | "clip";
+	tail: string;   // scan mode: possible split-wipe carryover
+	ring: string[]; // clip mode: rolling line window
+	cur: string;    // clip mode: current partial line
+}
+
+function transformRepaintChunks(shim: RepaintShim, chunk: string, term: any): string {
+	let out = "";
+	let pos = 0;
+	while (pos < chunk.length) {
+		if (shim.mode === "plain") {
+			const start = chunk.indexOf(REPAINT_SYNC_START, pos);
+			if (start === -1) { out += chunk.slice(pos); pos = chunk.length; break; }
+			out += chunk.slice(pos, start) + REPAINT_SYNC_START;
+			shim.mode = "scan";
+			shim.tail = "";
+			pos = start + REPAINT_SYNC_START.length;
+			continue;
+		}
+		if (shim.mode === "scan") {
+			// hay = previously-held tail + new bytes. Hold back at most
+			// (WIPE.length - 1) bytes so a split wipe marker can't slip out.
+			const hay = shim.tail + chunk.slice(pos);
+			const wipeAt = hay.indexOf(REPAINT_WIPE);
+			const endAt = hay.indexOf(REPAINT_SYNC_END);
+			if (wipeAt !== -1 && (endAt === -1 || wipeAt < endAt)) {
+				// Wipe inside this frame. Emit bytes BEFORE the wipe (they are
+				// pre-erase content), SWALLOW the wipe itself, start clipping.
+				out += hay.slice(0, wipeAt);
+				shim.mode = "clip";
+				shim.ring = [];
+				shim.cur = "";
+				pos += Math.max(0, wipeAt - shim.tail.length) + REPAINT_WIPE.length;
+				continue;
+			}
+			if (endAt !== -1) {
+				// Differential frame closes with no wipe → pure passthrough.
+				const stop = endAt + REPAINT_SYNC_END.length;
+				out += hay.slice(0, stop);
+				shim.mode = "plain";
+				shim.tail = "";
+				pos += Math.max(0, stop - shim.tail.length);
+				continue;
+			}
+			// Frame still open: stream everything except the held-back tail.
+			const emitLen = Math.max(0, hay.length - (REPAINT_WIPE.length - 1));
+			out += hay.slice(0, emitLen);
+			shim.tail = hay.slice(emitLen);
+			pos = chunk.length;
+			continue;
+		}
+		// clip mode: swallow frame body into a rolling line window until close.
+		const end = chunk.indexOf(REPAINT_SYNC_END, pos);
+		const slice = end === -1 ? chunk.slice(pos) : chunk.slice(pos, end);
+		shim.cur += slice;
+		let idx: number;
+		while ((idx = shim.cur.indexOf("\r\n")) !== -1) {
+			shim.ring.push(shim.cur.slice(0, idx));
+			shim.cur = shim.cur.slice(idx + 2);
+			if (shim.ring.length > 512) shim.ring.shift();
+		}
+		pos = end === -1 ? chunk.length : end + REPAINT_SYNC_END.length;
+		if (end === -1) break;
+		out += finishRepaintClip(shim, term) + REPAINT_SYNC_END;
+		shim.mode = "plain";
+	}
+	// Runaway guards: an unclosed frame must never swallow the stream forever.
+	if (shim.mode === "clip" && shim.ring.length * 200 > 2_000_000) {
+		out += finishRepaintClip(shim, term) + REPAINT_SYNC_END;
+		shim.mode = "plain";
+	}
+	if (shim.mode === "scan" && shim.tail.length > 2_000_000) {
+		out += shim.tail;
+		shim.tail = "";
+		shim.mode = "plain";
+	}
+	return out;
+}
+
+function finishRepaintClip(shim: RepaintShim, term: any): string {
+	const rows = term?.rows;
+	const lines = [...shim.ring];
+	if (shim.cur) lines.push(shim.cur); // trailing partial line (usually empty)
+	if (!rows || !Number.isFinite(rows) || rows <= 0 || lines.length <= rows) {
+		// Nothing to clip (small frame): replay the body untouched so nothing
+		// is lost.
+		return lines.join("\r\n");
+	}
+	const keep = lines.slice(lines.length - rows);
+	// Viewport paint from home, each row cleared so no wider old row can leave
+	// glyph residue. Matches pi's own bookkeeping (hardwareCursorRow /
+	// previousViewportTop assume exactly this paint).
+	return "\x1b[H" + keep.map((l) => "\x1b[2K" + l).join("\r\n");
+}
+
 export default function subagentsExtension(pi: ExtensionAPI) {
 	latestPi = pi;
+
+	// TUI flash fix (verified bug: full render wipes scrollback when a changed
+	// line sits above the viewport). Parent process only; children never render.
+	// PI_REPAINT_SHIM=0 disables.
+	if (process.env.PI_REPAINT_SHIM !== "0" && !IS_SUBAGENT_PROCESS) {
+		installRepaintShim(TuiMainScreen);
+	}
 
 	// Child role wiring (activity, auto-exit, interceptor).
 	if (IS_SUBAGENT_PROCESS) {
@@ -1428,7 +1587,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	// var, inbox dirs, config.json, per-agent frontmatter). Warn when the
 	// installed version falls outside the range we validated against, so an
 	// upstream change surfaces as a visible notice instead of silent breakage.
-	const PERMISSION_SYSTEM_TESTED_MAJOR = 42;
+	const PERMISSION_SYSTEM_TESTED_MAJOR = 51;
 	function checkPermissionSystemCompat(ctx: ExtensionContext): void {
 		if (IS_SUBAGENT_PROCESS) return;
 		try {
@@ -1658,11 +1817,19 @@ let gatePolicy: GatePolicy = "ask";
 const PERM_STATUS_KEY = "pi-permission-system"; // their footer slot
 
 function setPermissionYolo(enabled: boolean): void {
-	// Per-session yolo: each pi session is its own process, and the
-	// fixup-patched permission system prefers PI_SESSION_YOLO over the
-	// shared config file — so concurrent sessions keep independent gate
-	// policies (the file stays a fallback-only constant, never written).
+	// Permission-system v51: auto-approve is IN-MEMORY per session (ADR 0016) —
+	// files and env are no longer read. fixup.js exposes the session's
+	// AutoApproval instance on globalThis; /gate drives it directly, keeping the
+	// per-session semantics (no cross-session stomping) and children inherit
+	// gate=auto via the --auto-approve launch flag at spawn time.
 	try {
+		const approval = (globalThis as any).__piAutoApprove;
+		if (approval?.setAll) {
+			approval.setAll(enabled, { ui: latestCtx?.ui });
+			clearPermissionStatusSlot();
+			return;
+		}
+		// Pre-v51 install: env override path (patched reader in their index).
 		process.env.PI_SESSION_YOLO = enabled ? "1" : "0";
 		clearPermissionStatusSlot();
 	} catch { /* best-effort; popups just stay on */ }
@@ -1741,7 +1908,7 @@ function registerOrchestratorMode(pi: ExtensionAPI): void {
 				return;
 			}
 			if (!v) {
-				ctx.ui.notify(`Gate: ${gatePolicy} — ask = permission popups as configured · auto = workspace ungated + permission yolo · strict = same as ask without yolo`, "info");
+				ctx.ui.notify(`Gate: ${gatePolicy} — ask = permission popups as configured · auto = permission auto-approve (asks allowed, denies still deny) · strict = same as ask without yolo`, "info");
 				return;
 			}
 			if (!["ask", "auto", "strict"].includes(v)) {

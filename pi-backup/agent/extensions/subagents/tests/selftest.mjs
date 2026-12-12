@@ -189,13 +189,13 @@ step("browse stack (CLI, chrome, pi tool registration)");
 			writeFileSync(probe, `export default function (pi) {
 	pi.on("session_start", async () => {
 		const fs = await import("node:fs");
-		fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify((pi.getAllTools?.() ?? []).map((t) => t.name ?? t).filter((n) => String(n).startsWith("agent_browser"))));
+		fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify((pi.getAllTools?.() ?? []).map((t) => t.name ?? t).filter((n) => String(n).startsWith("agent_browser") || ["web_search", "web_fetch", "batch_web_fetch"].includes(String(n)))));
 	});
 }`);
 			const { spawnSync } = await import("node:child_process");
 			const r = spawnSync("pi", ["--mode", "json", "--session", `${TMP}/probe-browser.jsonl`, "-e", probe, "-p", ""], { timeout: 60_000 });
 			const names = JSON.parse(readFileSync(out, "utf8"));
-			const need = ["agent_browser", "agent_browser_qa", "agent_browser_action"];
+			const need = ["agent_browser", "web_search", "web_fetch", "batch_web_fetch"];
 			const missing = need.filter((n) => !names.includes(n));
 			missing.length === 0 ? pass(`browser tools registered in pi (${names.length})`) : fail(`missing browser tools: ${missing.join(", ")}`);
 		} catch (e) {
@@ -219,7 +219,7 @@ if (process.argv.includes("--live")) {
 	const sessionFile = `${TMP}/live.jsonl`;
 	const child = spawnRpcChild({
 		id: "livetest",
-		args: ["--mode", "rpc", "--session", sessionFile, "--model", "commandcode/inclusionai/ling-3.1-flash-1019:free"],
+		args: ["--mode", "rpc", "--session", sessionFile, "--model", "commandcode/stealth/glyph-cluster:free"],
 		env: {
 			PI_BLACKHOLE_PASSIVE: "1",
 			PI_SUBAGENT_SESSION: sessionFile,
@@ -269,7 +269,7 @@ if (process.argv.includes("--live")) {
 	const sf2 = `${TMP}/live-tools.jsonl`;
 	const child2 = spawn2({
 		id: "livetools",
-		args: ["--mode", "rpc", "--session", sf2, "--model", "commandcode/inclusionai/ling-3.1-flash-1019:free"],
+		args: ["--mode", "rpc", "--session", sf2, "--model", "commandcode/stealth/glyph-cluster:free"],
 		env: { PI_BLACKHOLE_PASSIVE: "1" },
 		cwd: TMP,
 		sessionFile: sf2,
