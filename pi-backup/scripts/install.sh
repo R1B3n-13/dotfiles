@@ -14,6 +14,20 @@ cp -r "$BAK/extensions" "$DST/extensions"
 cp -r "$BAK/pi-blackhole" "$DST/pi-blackhole" 2>/dev/null || true
 cp -r "$BAK/agents" "$DST/agents" 2>/dev/null || true
 cp -r "$BAK/skills" "$DST/skills" 2>/dev/null || true
+# Research pipeline (scripts + DB). Seed .env from env.example — the user
+# fills RESEARCH_EMAIL (OpenAlex polite-pool identity).
+if [ -d "$BAK/research-pipeline" ]; then
+	cp -r "$BAK/research-pipeline" "$DST/research-pipeline"
+	[ -f "$DST/research-pipeline/.env" ] || cp "$DST/research-pipeline/env.example" "$DST/research-pipeline/.env"
+
+fi
+# Python deps for the research pipeline, best effort (PEP-668 boxes may need
+# --break-system-packages or a venv; the pipeline reports the missing module
+# loudly on first use). sqlite-vec+httpx = search/fetch; fastembed+onnxruntime
+# = the index/embedding step (downloads the bge-small model to /tmp on first
+# run — tmpfs, re-downloads after reboot; ~65MB).
+python3 -c "import sqlite_vec, httpx, fastembed, onnxruntime" 2>/dev/null || \
+	python3 -m pip install --user sqlite-vec httpx fastembed onnxruntime 2>/dev/null || true
 cp "$BAK/"*.md "$DST/" 2>/dev/null || true
 
 # Reinstall npm packages (permission system, adapters, providers...).

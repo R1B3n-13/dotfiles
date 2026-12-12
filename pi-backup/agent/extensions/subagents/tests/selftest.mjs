@@ -24,7 +24,7 @@ const agentDir = "/home/R1B3n/.pi/agent";
 for (const f of ["index.ts", "surface.ts", "session.ts", "activity.ts", "status.ts", "ask-ui.ts"]) {
 	existsSync(`${EXT}/${f}`) ? pass(f) : fail(`missing ${f}`);
 }
-for (const w of ["orchestrator-workflow.md", "plan-workflow.md", "qa-workflow.md"]) {
+for (const w of ["orchestrator-workflow.md", "plan-workflow.md", "qa-workflow.md", "academic-workflow.md"]) {
 	existsSync(`${agentDir}/${w}`) ? pass(`${w} deployed`) : fail(`${w} missing`);
 }
 if (existsSync(`${agentDir}/skills/ask-user/SKILL.md`)) pass("ask-user skill installed");

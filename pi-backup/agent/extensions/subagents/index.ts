@@ -20,6 +20,7 @@ import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { TuiMainScreen } from "@earendil-works/pi-tui";
+import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1665,6 +1666,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 	registerSubagentsListTool(pi);
 	registerAskUserTool(pi);
 	registerCommandAndRenderers(pi);
+	registerResearchTool(pi);
 	registerOrchestratorMode(pi);
 	registerSubagentModelCommand(pi);
 	registerModeWriteGate(pi);
@@ -1680,6 +1682,7 @@ const MODES: Record<string, { icon: string; label: string; file: string }> = {
 	// plan/qa icons: 📋 / 🔍
 	plan: { icon: "📋", label: "plan", file: "plan-workflow.md" },
 	qa: { icon: "🔍", label: "qa", file: "qa-workflow.md" },
+	academic: { icon: "🔬", label: "academic", file: "academic-workflow.md" },
 };
 
 /** Skills kept visible per mode; the catalog is cheap (~1.2k tokens) but a
@@ -1693,6 +1696,11 @@ const MODES: Record<string, { icon: string; label: string; file: string }> = {
 // keeps only the lenses built for it. Everything else — shopify, ucp,
 // ask-user, ponytail, caveman, any future package skill — stays visible in
 // every mode.
+// Skills that exist ONLY inside one mode (hidden in every other mode,
+// including no-mode). research-pipeline is the academic mode's whole flow;
+// showing it elsewhere is duplicate context (the workflow already carries it).
+const MODE_ONLY_SKILLS = new Set(["research-pipeline"]);
+
 const GSTACK_SKILL_LENS = new Set([
 	"office-hours", "plan-ceo-review", "plan-eng-review", "review", "investigate", "context-save", "context-restore",
 ]);
@@ -1703,6 +1711,7 @@ const MODE_SKILLS: Record<string, string[]> = {
 };
 
 let activeMode: string | null = null;
+let toolScopingDone = false;
 const modeTextCache = new Map<string, string>();
 
 function loadModeText(mode: string): string {
@@ -1770,23 +1779,27 @@ function persistGate(): void {
 	} catch {}
 }
 
+/** Listing-time tool scoping for the active mode: hide tools the mode fully
+ * blocks so the model never even sees them (zero wasted attempts). Tools with
+ * conditional rules (.md-only write/edit, bash write patterns) stay visible
+ * and are gated at execution time. Called from setMode AND from session_start
+ * (boot/restore), because tool registration happens after boot on pi ≥1.10. */
+function applyToolScoping(pi: ExtensionAPI, mode: string | null): void {
+	if (IS_SUBAGENT_PROCESS) return;
+	const api = pi as any;
+	let names: string[] = (api.getAllTools?.() ?? []).map((t: any) => t.name ?? t);
+	// research is academic-only: hidden in every other mode and in no-mode.
+	if (mode !== "academic") names = names.filter((n) => n !== "research");
+	if (mode && MODE_READ_ONLY.has(mode)) {
+		names = names.filter((n) => n !== "replace" && n !== "insert");
+	}
+	api.setActiveTools?.(names);
+}
+
 function setMode(pi: ExtensionAPI, mode: string | null): void {
 	activeMode = mode;
 	persistMode(mode);
-	// Listing-time filtering: hide tools the mode fully blocks so the model
-	// never even sees them (zero wasted attempts). Tools with conditional
-	// rules (.md-only write/edit, bash write patterns) stay visible and are
-	// gated at execution time by registerModeWriteGate. Runtime reference to
-	// the MODE_READ_ONLY const below is safe: setMode only runs post-init.
-	if (!IS_SUBAGENT_PROCESS) {
-		const api = pi as any;
-		const all: string[] = (api.getAllTools?.() ?? []).map((t: any) => t.name ?? t);
-		if (mode && MODE_READ_ONLY.has(mode)) {
-			api.setActiveTools?.(all.filter((n) => n !== "replace" && n !== "insert"));
-		} else {
-			api.setActiveTools?.(all);
-		}
-	}
+	applyToolScoping(pi, mode);
 	setFooter(mode);
 	void pi;
 }
@@ -1859,6 +1872,104 @@ function registerModeWriteGate(pi: ExtensionAPI): void {
 				return { block: true, reason: `Mode ${activeMode} is read-only: shell writes (redirects, file mutations, package installs) are blocked.${off}` };
 			}
 		}
+	});
+}
+
+// ── research tool: literature-research pipeline CLI wrapper (academic mode) ──
+
+const RESEARCH_COMMANDS = new Set([
+	"search", "export-screen", "apply-screen", "export-extract", "apply-extract",
+	"table", "download", "set-aa", "index", "recall", "export-ideas", "apply-ideas",
+	"export-novelty", "apply-novelty", "report", "export-bibtex", "set-read", "failures",
+]);
+
+/** Per-command timeouts (ms). `index` first-run downloads a ~90MB embedding
+ * model; `download` fetches many PDFs. Everything else is quick. */
+const RESEARCH_TIMEOUT_MS: Record<string, number> = {
+	index: 15 * 60_000,
+	download: 10 * 60_000,
+	table: 3 * 60_000,
+	search: 3 * 60_000,
+	recall: 3 * 60_000,
+};
+
+const RESEARCH_MAX_OUTPUT = 30_000;
+
+/** Pipeline dir resolution: explicit env → shipped with pi. The workflow
+ * teaches the same order, plus "ask the user" as the last resort. */
+function resolveResearchPipelineDir(): string {
+	if (process.env.RESEARCH_PIPELINE_DIR) return process.env.RESEARCH_PIPELINE_DIR;
+	const shipped = join(getAgentConfigDir(), "research-pipeline");
+	if (existsSync(join(shipped, "pipeline.py"))) return shipped;
+	return ""; // caller asks the user
+}
+
+function registerResearchTool(pi: ExtensionAPI): void {
+	if (IS_SUBAGENT_PROCESS) return; // academic pipeline runs in the parent only
+	pi.registerTool({
+		name: "research",
+		label: "Research Pipeline",
+		description:
+			"Run a literature-research pipeline command (academic mode). " +
+			"Commands: search, export-screen, apply-screen, export-extract, apply-extract, table, download, set-aa, index, recall, export-ideas, apply-ideas, export-novelty, apply-novelty, report, failures. " +
+			"Pass file arguments as bare paths relative to the pipeline dir (the tool runs there). " +
+			"Output is stdout (JSON for export-* commands), truncated at ~30KB; on failure, check `research failures --component <command>`. " +
+			"Follow the academic-workflow discipline for the LLM steps between commands.",
+		promptSnippet: "Run the literature-research pipeline CLI (academic mode only).",
+		parameters: Type.Object({
+			command: Type.String({ description: "Pipeline subcommand (see list)" }),
+			args: Type.Optional(Type.Array(Type.String(), { description: "Command arguments, e.g. [\"<query>\", \"--limit\", \"30\"]" })),
+		}),
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const command = String(params.command ?? "").trim();
+			if (!RESEARCH_COMMANDS.has(command)) {
+				return {
+					content: [{ type: "text", text: `Unknown research command "${command}". Allowed: ${[...RESEARCH_COMMANDS].join(", ")}.` }],
+					details: { error: "unknown command" },
+				};
+			}
+			const args = (params.args ?? []).map((a: unknown) => String(a));
+			for (const a of args) {
+				if (a.startsWith("-") && !/^-{1,2}[a-zA-Z][\w-]*$/.test(a)) {
+					return {
+						content: [{ type: "text", text: `Invalid argument "${a.slice(0, 40)}": args must be plain values or well-formed flags.` }],
+						details: { error: "bad arg" },
+					};
+				}
+			}
+			const dir = resolveResearchPipelineDir();
+			if (!dir) {
+				return {
+					content: [{ type: "text", text: "Pipeline directory not found. Set $RESEARCH_PIPELINE_DIR or tell me the directory containing pipeline.py." }],
+					details: { error: "no pipeline dir" },
+				};
+			}
+			const timeoutMs = RESEARCH_TIMEOUT_MS[command] ?? 3 * 60_000;
+			try {
+				const stdout = await new Promise<string>((resolve, reject) => {
+					const child = execFile(
+						"python3",
+						[join(dir, "pipeline.py"), command, ...args],
+						// Session cwd: PDFs/reports land in <session cwd>/research/.
+						// pipeline.py's own dir is on sys.path, so its imports work.
+						{ cwd: (ctx?.cwd as string) || dir, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 },
+						(err: Error | null, stdout: string) => (err ? reject(err) : resolve(stdout)),
+					);
+					signal?.addEventListener("abort", () => child.kill(), { once: true });
+				});
+				const text = stdout.length > RESEARCH_MAX_OUTPUT
+					? stdout.slice(0, RESEARCH_MAX_OUTPUT) + "\n... (truncated " + (stdout.length - RESEARCH_MAX_OUTPUT) + " chars; full output in the pipeline dir)"
+					: stdout;
+				return { content: [{ type: "text", text: text.trim() || "(no output)" }], details: { error: undefined } };
+			} catch (err: any) {
+				const stderr = String(err?.stderr ?? "").slice(0, 4_000);
+				const message = String(err?.message ?? err).slice(0, 2_000);
+				return {
+					content: [{ type: "text", text: "research " + command + " failed.\n" + message + (stderr ? "\nstderr:\n" + stderr : "") + "\n\nCheck the audit log: research failures --component " + command }],
+					details: { error: message },
+				};
+			}
+		},
 	});
 }
 
@@ -1979,10 +2090,25 @@ function registerOrchestratorMode(pi: ExtensionAPI): void {
 		} catch {}
 	});
 	pi.on("before_agent_start", (event) => {
+		// One-shot tool scoping: by the first agent start, ALL tools are
+		// registered — session_start ran against a partial list (setActiveTools
+		// replaces the whole set, so a partial call would drop late-registered
+		// tools permanently). Restore the full-scoped set here.
+		if (!toolScopingDone) {
+			toolScopingDone = true;
+			applyToolScoping(pi, activeMode);
+		}
 				// Mode-scoped gstack lenses: drop only the workflow skills that were
 		// not built for this mode. Global/package skills are never filtered.
+		const opts = event.systemPromptOptions as { skills?: Array<{ name?: string }> };
+		// Mode-only skills (research-pipeline → academic) are hidden everywhere
+		// except their own mode, no-mode included.
+		if (activeMode !== "academic" && Array.isArray(opts.skills)) {
+			opts.skills = opts.skills.filter((sk) => !sk?.name || !MODE_ONLY_SKILLS.has(sk.name));
+		}
+		// Mode-scoped gstack lenses: drop only the workflow skills that were
+		// not built for this mode. Global/package skills are never filtered.
 		if (activeMode && MODE_SKILLS[activeMode]) {
-			const opts = event.systemPromptOptions as { skills?: Array<{ name?: string }> };
 			const keep = new Set(MODE_SKILLS[activeMode]);
 			if (Array.isArray(opts.skills)) {
 				opts.skills = opts.skills.filter(

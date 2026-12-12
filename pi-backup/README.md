@@ -64,7 +64,7 @@ Four modes — normal is a first-class state, not an absence:
 | `📋 plan` | plan | **nothing — structurally read-only** | n/a |
 | `🔍 qa` | qa | **nothing — structurally read-only** | n/a |
 
-`/mode orchestrator|plan|qa` switches (no args shows current; `/mode off`/`/orchestrator` menu exits). `/gate ask|auto|strict` presets the permission-system posture in the writer modes (auto = permission yolo: asks become allows, `deny` rules still enforce); `/gate` in plan/qa reports n/a.
+`/mode orchestrator|plan|qa|academic` switches (no args shows current; `/mode off`/`/orchestrator` menu exits). `/gate ask|auto|strict` presets the permission-system posture in the writer modes (auto = permission yolo: asks become allows, `deny` rules still enforce); `/gate` in plan/qa reports n/a.
 
 **Session-scoped state.** Mode + gate live in the session's own artifacts dir — a fresh session always boots 💬 normal with gate `ask` (popups on); a session that ever changed its gate keeps that policy on reopen. Gate enforcement is per-session: `fixup.js` patches the permission system to prefer the `PI_SESSION_YOLO` env var over the shared config file (each session is its own process → independent policies, no last-boot-wins). Children spawn from the parent's env, so they inherit the parent's gate policy — auto is auto in children too, while yolo still only rewrites ask→allow (deny rules like `rm -rf`, `.env`, `~/.ssh` stay enforced everywhere).
 
@@ -123,7 +123,19 @@ Neither subagent belongs to one mode — both are spawnable from any session, an
 - **`reviewer`** — code-only static reviewer. Tools: `read`, `lsp_diagnostics`, `anchor_grep`, `ast_grep`, `bash` (for running tests). Strict verdict format (APPROVE/FIX with reasons). QA mode's default review path; equally usable for a second opinion anywhere.
 - **`browser-probe`** — live-browser probe. Tools: `agent_browser`, `agent_browser_qa`, `agent_browser_action`, `read`, `bash`. Assert-first browser verification (text/selector/console); screenshots file-first and only for visual steps or failure evidence. QA mode's live-verification path; plan mode's on-demand live-page reader.
 
-### Adopted skills + their helper CLIs
+#### Academic mode (🔬) — literature research pipeline
+
+`/mode academic` appends the research discipline and exposes the `research` tool — the ONLY mode with either. The tool wraps the pipeline CLI (`pipeline.py`: search / screen / extract / table / download / set-aa / index / recall / ideas / novelty / report / export-bibtex / failures) with an allowlist, per-command timeouts (index 15 min), 30KB output cap, and execFile (no shell). The agent does the LLM steps between commands per the workflow (screening/extraction via read-only subagent fan-out, grounding rules, AA-fallback browser flow — one batch call max 3/run). Pipeline ships with pi at `~/.pi/agent/research-pipeline` — scripts, **`papers.db`** (the corpus: papers, chunks, runs, failure audit), **`pdfs/`** (downloaded fulltexts), **`report_run*.md`**, **`.env`** AND **`env.example`** are all carried by backup and restored by install.sh. Dir resolution: `$RESEARCH_PIPELINE_DIR` → shipped → ask.
+
+**Env vars** (documented in `env.example`): `RESEARCH_EMAIL` (required — OpenAlex polite-pool identity; set in `.env` once, restored on new installs; change it in the pipeline dir and the next backup carries it), `RESEARCH_PIPELINE_DIR` (optional override of the pipeline location).
+
+**No state ships at all.** The pipeline dir carries only code + `env.example`. The corpus (`papers.db`), PDFs, and reports are **per-project session data** in the working dir's `research/` folder — created on demand there, never inside pi. Point `RESEARCH_DB` at a shared file to reuse a corpus across projects. **Corpus — fully yours to manage.** `papers.db` is research data, not pi installation; it never appears in this backup. Back up `<project>/research/papers.db` yourself (a plain file copy or `gzip` is all it needs — SQLite compresses ~60%). Features beyond the base flow: run diffing (NEW badge + "only new in this run" filter for papers first seen in the current run), read-state (`research set-read <id> read|unread`, report "hide read" filter), parallel OA downloads (4 workers), persistent embedding-model cache (`~/.cache/fastembed` — no more per-reboot re-download).
+
+**Python deps** (`sqlite-vec`, `httpx`, `fastembed`, `onnxruntime`) are auto-installed by install.sh, best effort (PEP-668 boxes may need a venv; the pipeline names the missing module loudly on first use). The bge-small embedding model (~65MB) is NOT shipped — fastembed downloads it once to the persistent `~/.cache/fastembed` on the first `research index` (override with `FASTEMBED_CACHE_PATH`). Skill `research-pipeline` was deleted (the workflow carries the flow; skill + mode = duplicate context). Gate posture: normal (generic writes go through the permission system; the pipeline's own writes go through the `research` tool).
+
+**Report artifacts:** `research report` writes `report_run<N>.html` (self-contained interactive report — sortable/filterable paper table, idea cards with grounding chips, copy-citation buttons, BibTeX tab; inline CSS/JS, no CDN, works offline from `file://`) plus the plain `.md`, both into `<session cwd>/research/`. `research export-bibtex` prints BibTeX for kept papers. PDFs, reports, and the `research/` dir are **session outputs in the working directory** — per-project, never shipped; `papers.db` (the corpus — the only non-reconstructible state) ships with backup, gzipped automatically past 20MB.
+
+## Adopted skills + their helper CLIs
 
 Seven workflow skills were adopted from [gstack](https://github.com/garrytan/gstack) (`office-hours`, `plan-ceo-review`, `plan-eng-review`, `review`, `investigate`, `context-save`, `context-restore`) with Claude-specific machinery stripped, tool names rewritten for pi, and every reference to unavailable helper CLIs removed. gstack's own browsing machinery (the Aside agent, the /browse skill, gstack-render) was removed and remapped: live-page lookups go through browser-probe / the native agent_browser tools. The three helper CLIs the skills actually need are vendored at `agent/skills/bin/` — de-gstaccked and renamed: `project-slug` (derive project slug + branch), `skill-config` (key-value config store), `skill-paths` (portable state-root paths).
 
@@ -144,6 +156,7 @@ pi-backup/
 |   ├── pi-blackhole/pi-blackhole-config.json ← pi-blackhole extension config
 │   ├── orchestrator-workflow.md, plan-workflow.md,
 │   │   qa-workflow.md                        ← mode workflow files (appended by /mode)
+│   │   academic-workflow.md                  ← literature-research pipeline discipline (🔬 mode)
 │   ├── GIT_PACKAGES.txt                      ← git package manifest
 │   └── npm/package.json                      ← npm package manifest
 │   ├── mcp-adapter.json, caveman.json,

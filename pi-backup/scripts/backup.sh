@@ -27,6 +27,15 @@ cp "$SRC/pi-blackhole/pi-blackhole-config.json" "$DST/pi-blackhole/" 2>/dev/null
 cp -r "$SRC/agents" "$DST/agents" 2>/dev/null || true
 cp -r "$SRC/skills" "$DST/skills" 2>/dev/null || true
 
+# Research pipeline CODE only (scripts + env.example). Everything with state
+# lives in the session working dir (research/papers.db, research/pdfs/,
+# research/reports) and is the user's to back up — see backup-research.sh.
+# .env is excluded too (user email; install.sh seeds it from env.example).
+if [ -d "$SRC/research-pipeline" ]; then
+	cp -r "$SRC/research-pipeline" "$DST/research-pipeline"
+	rm -f "$DST/research-pipeline/.env" "$DST/research-pipeline/papers.db"
+fi
+
 # User-side UI configs that live outside ~/.pi/agent (ponytail footer prefs).
 mkdir -p "$DST/config"
 cp "$HOME/.config/ponytail/config.json" "$DST/config/ponytail-config.json" 2>/dev/null || true
