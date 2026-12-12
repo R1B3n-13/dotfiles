@@ -112,6 +112,7 @@ def cmd_download(args):
                     ok += 1
             except Exception as e:
                 print(f"  #{futures[fut]} error: {e}")
+    conn = db.connect()
     fb = conn.execute(
         "SELECT id, title, doi, doi_url FROM papers WHERE fulltext_status IN "
         "('aa_fallback','failed') AND kept=1 ORDER BY relevance DESC").fetchall()
