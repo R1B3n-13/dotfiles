@@ -69,3 +69,21 @@ for (const pkgName of ["pi-lsp-adapter", "pi-smart-fetch"]) {
 		}
 	} catch {}
 }
+
+// 4. pi-permission-system v51: suppress its own "auto-approve" footer slot —
+// it re-fires after every ask/launch and duplicates the subagents mode footer
+// (normal • auto). Same collision the old yolo badge had, new location.
+// Guarded exact-match; skipped silently when upstream moves the code.
+{
+	const apPath = path.join(nm, "@gotgenes", "pi-permission-system", "src", "authority", "auto-approval.ts");
+	try {
+		let t = fs.readFileSync(apPath, "utf8");
+		const orig = "    sink.ui.setStatus(\n      STATUS_KEY,\n      this.isActive() ? AUTO_APPROVE_STATUS : undefined,\n    );";
+		const marker = "[subagents-fixup] auto-approve footer slot suppressed";
+		if (!t.includes(marker) && t.includes(orig)) {
+			t = t.replace(orig,
+				"    sink.ui.setStatus(STATUS_KEY, undefined); // " + marker);
+			fs.writeFileSync(apPath, t);
+		}
+	} catch {}
+}

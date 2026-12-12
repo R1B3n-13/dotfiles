@@ -32,6 +32,5 @@
       ":(){ :|:& };:": "deny"
     },
     "external_directory": "ask"
-  },
-  "yoloMode": false
+  }
 }
