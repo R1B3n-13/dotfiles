@@ -24,8 +24,27 @@ def cmd_search(args):
         print(f"  total papers in db: {n}")
 
 
-def _dump(rows):
-    print(json.dumps([dict(r) for r in rows], indent=1, ensure_ascii=False))
+def _dump(rows, out=None, chunks=None):
+    """Print JSON, write to `out` (--out), or split into `chunks` even parts
+    written as PATH.partN.json (subagent fan-out slices)."""
+    data = json.dumps([dict(r) for r in rows], indent=1, ensure_ascii=False)
+    if out and chunks:
+        n = max(1, min(chunks, len(rows)))
+        size = -(-len(rows) // n)
+        paths = []
+        for i in range(0, len(rows), size):
+            part = out.replace(".json", f".part{i // size + 1}.json")
+            with open(part, "w") as fh:
+                fh.write(json.dumps(rows[i:i + size], indent=1, ensure_ascii=False) + "\n")
+            paths.append(part)
+        print(f"wrote {len(rows)} records in {len(paths)} chunks -> " + " ".join(paths))
+        return
+    if out:
+        with open(out, "w") as fh:
+            fh.write(data + "\n")
+        print(f"wrote {len(rows)} records -> {out}")
+    else:
+        print(data)
 
 
 def cmd_export_screen(args):
@@ -33,7 +52,7 @@ def cmd_export_screen(args):
     rows = conn.execute(
         "SELECT id, title, authors, year, venue, citations, abstract, tldr, source "
         "FROM papers WHERE kept IS NULL ORDER BY citations DESC").fetchall()
-    _dump(rows)
+    _dump(rows, out=args.out, chunks=getattr(args, 'chunks', None))
 
 
 def cmd_apply_screen(args):
@@ -61,7 +80,7 @@ def cmd_export_extract(args):
         if d["fulltext"]:
             d["fulltext"] = d["fulltext"][:6000]  # cap context for the agent
         out.append(d)
-    _dump(out)
+    _dump(out, out=args.out, chunks=getattr(args, "chunks", None))
 
 def cmd_apply_extract(args):
     conn = db.connect()
@@ -73,18 +92,25 @@ def cmd_apply_extract(args):
              item.get("finding", ""), item.get("limitation", ""),
              item.get("basis"), db.now(), item["id"]))
     conn.commit()
+    # Mark kept-but-unextractable papers explicitly (empty abstract).
+    conn.execute("UPDATE papers SET extract_basis='no_abstract' "
+                 "WHERE kept=1 AND (task IS NULL OR task='') AND (abstract IS NULL OR abstract='') "
+                 "AND extract_basis IS NULL")
+    conn.commit()
     db.papers_fts_rebuild(conn)
     print("extraction applied")
 
 
 def cmd_table(args):
     conn = db.connect()
-    rows = conn.execute(
-        "SELECT id, title, authors, doi, doi_url, year, pub_date, venue, citations, "
-        "relevance, task, method, data, finding, limitation, oa_pdf_url, "
-        "fulltext_status FROM papers WHERE kept=1 ORDER BY relevance DESC, citations DESC"
-    ).fetchall()
-    _dump(rows)
+    q = ("SELECT id, title, authors, doi, doi_url, year, pub_date, venue, citations, "
+         "relevance, task, method, data, finding, limitation, oa_pdf_url, "
+         "fulltext_status FROM papers WHERE kept=1 ORDER BY relevance DESC, citations DESC")
+    params: list = []
+    if getattr(args, "top", None):
+        q += " LIMIT ?"
+        params.append(args.top)
+    _dump(conn.execute(q, params).fetchall(), out=args.out)
 
 
 def cmd_download(args):
@@ -103,15 +129,38 @@ def cmd_download(args):
             return fetch.download_oa(c, paper_id)
         finally:
             c.close()
+    # Host politeness: 4 workers for normal hosts, but arXiv gets at most one
+    # fetch at a time with >=1s spacing (its SSL endpoints choke otherwise).
+    def _host(paper_id: int) -> str:
+        row = next(r for r in rows if r["id"] == paper_id)
+        url = row["oa_pdf_url"] or ""
+        return "arxiv" if "arxiv.org" in url or "export.arxiv.org" in url else "other"
     ok = 0
+    groups: dict[str, list[int]] = {}
+    for r in rows:
+        groups.setdefault(_host(r["id"]), []).append(r["id"])
     with ThreadPoolExecutor(max_workers=4) as ex:
-        futures = {ex.submit(_one, r["id"]): r["id"] for r in rows}
+        futures: dict = {}
+        for host, ids in groups.items():
+            if host == "arxiv":
+                # serialize inside one worker task with spacing
+                def _seq(ids=ids):
+                    import time as _t
+                    got = 0
+                    for pid in ids:
+                        if _one(pid):
+                            got += 1
+                        _t.sleep(1.0)
+                    return got
+                futures[ex.submit(_seq)] = sum(ids == ids for ids in ids)
+            else:
+                for pid in ids:
+                    futures[ex.submit(_one, pid)] = pid
         for fut in as_completed(futures):
             try:
-                if fut.result():
-                    ok += 1
+                ok += fut.result() or 0
             except Exception as e:
-                print(f"  #{futures[fut]} error: {e}")
+                print(f"  error: {e}")
     conn = db.connect()
     fb = conn.execute(
         "SELECT id, title, doi, doi_url FROM papers WHERE fulltext_status IN "
@@ -147,21 +196,33 @@ def cmd_export_ideas(args):
     rows = conn.execute(
         "SELECT id, task, method, finding, limitation, relevance, title, year "
         "FROM papers WHERE kept=1 ORDER BY relevance DESC").fetchall()
-    _dump(rows)
+    _dump(rows, out=args.out)
+
+
+
+def _validate_paper_ids(conn, ids: list[int], label: str, force: bool) -> None:
+    """Reject a reference list containing unknown paper ids (--force bypasses)."""
+    known = {r["id"] for r in conn.execute("SELECT id FROM papers")}
+    bad = sorted(set(ids) - known)
+    if bad and not force:
+        raise SystemExit(f"unknown paper ids in {label}: {bad} (use --force to apply anyway)")
 
 
 def cmd_apply_ideas(args):
     conn = db.connect()
     cur = conn.execute("SELECT MAX(id) m FROM runs").fetchone()
     run_id = cur["m"]
-    for item in json.load(open(args.file)):
+    items = json.load(open(args.file))
+    for n, item in enumerate(items, 1):
+        _validate_paper_ids(conn, item.get("grounding", []), f"idea {n} grounding", args.force)
+    for item in items:
         conn.execute(
             "INSERT INTO ideas(run_id, text, grounding, created_at, updated_at) "
             "VALUES (?,?,?,?,?)",
             (run_id, item["text"], json.dumps(item.get("grounding", [])),
              db.now(), db.now()))
     conn.commit()
-    print(f"{len(json.load(open(args.file)))} ideas added (run {run_id})")
+    print(f"{len(items)} ideas added (run {run_id})")
 
 
 def cmd_export_novelty(args):
@@ -172,12 +233,21 @@ def cmd_export_novelty(args):
             "SELECT id, text FROM ideas WHERE novelty IS NULL ORDER BY id"):
         hits = fetch.recall(conn, idea["text"], k=5)
         out.append({"idea": dict(idea), "recall_hits": hits})
-    _dump(out)
+    _dump(out, out=args.out)
 
 
 def cmd_apply_novelty(args):
     conn = db.connect()
-    for item in json.load(open(args.file)):
+    items = json.load(open(args.file))
+    for n, item in enumerate(items, 1):
+        # closest_works entries may be {title, why_close} dicts, not ids —
+        # validate only when raw ids are used.
+        for ref in item.get("closest_works", []):
+            if isinstance(ref, int):
+                _validate_paper_ids(conn, [ref], f"idea {item['idea_id']} closest_works", args.force)
+        if not conn.execute("SELECT 1 FROM ideas WHERE id=?", (item["idea_id"],)).fetchone() and not args.force:
+            raise SystemExit(f"unknown idea id {item['idea_id']} (use --force to ignore)")
+    for item in items:
         conn.execute(
             "UPDATE ideas SET novelty=?, relevance=?, closest_works=?, rationale=?, "
             "updated_at=? WHERE id=?",
@@ -330,7 +400,7 @@ function render() {
       <td>${p.run_id === D.current_run_id ? '<span class="badge b-n">NEW</span> ' : ""}<a href="${esc(p.doi_url || p.oa_pdf_url || "#")}" target="_blank">${esc(p.title)}</a>${p.read ? ' <span class="badge b-ok">read</span>' : ""}<br><span class="lim">${esc(p.authors_s)}</span>${p.venue ? ` · <span class="lim">${esc(p.venue)}</span>` : ""}</td>
       <td>${p.year || "—"}</td><td>${p.citations}</td>
       <td><span class="badge ${p.fulltext_status.includes("downloaded") || p.fulltext_status === "aa_downloaded" ? "b-ok" : "b-no"}">${esc(p.fulltext_status)}</span></td>
-      <td class="lim-cell" onclick="this.classList.toggle('open')">${esc(p.limitation || "—")}</td>
+      <td class="lim-cell" onclick="this.classList.toggle('open')">${esc(p.limitation || (p.extract_basis === "no_abstract" ? "no abstract available — not extracted" : "—"))}</td>
       <td>${[p.oa_pdf_url && `<a href="${esc(p.oa_pdf_url)}" target="_blank">pdf</a>`, p.doi_url && `<a href="${esc(p.doi_url)}" target="_blank">doi</a>`, p.arxiv_id && `<a href="https://arxiv.org/abs/${esc(p.arxiv_id)}" target="_blank">arXiv</a>`].filter(Boolean).join(" · ") || "—"}</td>
       <td><button onclick="cp(bibOf(${p.id}), this)">copy</button></td>
     </tr>`).join("");
@@ -353,10 +423,11 @@ function dlBib() {
       ${i.closest_works && i.closest_works !== "[]" ? `<p class="lim">Closest work: ${esc(i.closest_works)}</p>` : ""}
       <div>${(i.grounding || []).map(g => `<span class="chip" onclick="document.getElementById('papers').classList.remove('hide');document.getElementById('ideas').classList.add('hide');location.hash='#p${g}'">paper ${g} ↗</span>`).join("")}</div>
     </div>`).join("") || "<p class='lim'>no ideas yet</p>";
-  document.getElementById("fails").innerHTML = D.failures.length
+  const health = (D.health || []).map(h => `<span class="badge b-no">${esc(h.component)}: ${h.n} failures</span>`).join(" ");
+  document.getElementById("fails").innerHTML = (health ? `<div style="margin:10px 0">Run health — ${health}</div>` : "") + (D.failures.length
     ? `<table><tr><th>ts</th><th>component</th><th>doi</th><th>error</th></tr>` +
       D.failures.map(f => `<tr><td>${esc(f.ts)}</td><td>${esc(f.component)}</td><td>${esc(f.doi || "—")}</td><td class="lim">${esc(f.error)}</td></tr>`).join("") + "</table>"
-    : "<p class='lim'>no failures recorded</p>";
+    : "<p class='lim'>no failures recorded</p>");
   document.getElementById("bibbox").textContent = Object.values(D.bib).join("\n\n");
   render();
 })();
@@ -383,7 +454,8 @@ def cmd_report(args):
     for r in conn.execute(
             "SELECT * FROM papers WHERE kept=1 ORDER BY relevance DESC, citations DESC"):
         links = " · ".join(x for x in [r["oa_pdf_url"], r["doi_url"]] if x)
-        tags = (" NEW" if r["id"] in new_ids else "") + (" READ" if r["read"] else "")
+        tags = (" NEW" if r["id"] in new_ids else "") + (" READ" if r["read"] else "") \
+               + (" [no abstract — not extracted]" if r["extract_basis"] == "no_abstract" else "")
         lines.append(f"| {r['relevance']} | {r['title']}{tags} | "
                      f"{', '.join(json.loads(r['authors'])[:3])} | {r['doi'] or '—'} | "
                      f"{r['year'] or '—'} | {r['citations']} | {links} | "
@@ -402,10 +474,14 @@ def cmd_report(args):
     fails = conn.execute(
         "SELECT ts, component, error, doi FROM failures ORDER BY ts DESC LIMIT 10"
     ).fetchall()
-    if fails:
-        lines.append("\n## Recent failures\n")
-        for f in fails:
-            lines.append(f"- `{f['ts']}` {f['component']}: {f['error'][:100]}")
+    # Run health: failures grouped by component since the run started.
+    health = conn.execute(
+        "SELECT component, COUNT(*) n, MAX(ts) last FROM failures "
+        "WHERE ts >= ? GROUP BY component ORDER BY n DESC", (run["started_at"],)).fetchall()
+    if health:
+        lines.append("\n## Run health\n")
+        for h in health:
+            lines.append(f"- {h['component']}: {h['n']} failures, last {h['last']} — see `failures --component {h['component']}`")
     os.makedirs(db.REPORT_DIR, exist_ok=True)
     path = os.path.join(db.REPORT_DIR, f"report_run{run['id']}.md")
     with open(path, "w") as fh:
@@ -424,6 +500,9 @@ def cmd_report(args):
         except Exception: i["grounding"] = []
     fails = [dict(r) for r in conn.execute(
         "SELECT ts, component, doi, error FROM failures ORDER BY ts DESC LIMIT 40")]
+    health = [dict(r) for r in conn.execute(
+        "SELECT component, COUNT(*) n, MAX(ts) last FROM failures "
+        "WHERE ts >= ? GROUP BY component ORDER BY n DESC", (run["started_at"],))]
     all_kept = [dict(r) for r in conn.execute(
         "SELECT * FROM papers WHERE kept=1 ORDER BY relevance DESC, citations DESC")]
     bib = {p["id"]: _bibtex_entry(p) for p in all_kept}
@@ -432,7 +511,7 @@ def cmd_report(args):
         "kept": conn.execute("SELECT COUNT(*) c FROM papers WHERE kept=1").fetchone()["c"],
     }
     data = {"run": dict(run), "papers": papers, "ideas": ideas, "failures": fails,
-            "bib": bib, "counts": counts, "current_run_id": run["id"]}
+            "bib": bib, "counts": counts, "current_run_id": run["id"], "health": health}
     html = (_HTML_TEMPLATE
             .replace("__RUN_ID__", str(run["id"]))
             .replace("__DATA__", json.dumps(data, ensure_ascii=False)))
@@ -441,6 +520,16 @@ def cmd_report(args):
         fh.write(html)
     print(path)
     print(html_path)
+
+
+def cmd_fts_rebuild(args):
+    conn = db.connect()
+    conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+    conn.execute("INSERT INTO papers_fts(papers_fts) VALUES('rebuild')")
+    conn.commit()
+    print("FTS indexes rebuilt:",
+          conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0], "chunks,",
+          conn.execute("SELECT COUNT(*) FROM papers").fetchone()[0], "papers")
 
 
 def cmd_set_read(args):
@@ -475,14 +564,18 @@ def main():
         "--notes", default="")
     s.set_defaults(fn=cmd_search)
 
-    s = sub.add_parser("export-screen"); s.set_defaults(fn=cmd_export_screen)
+    s = sub.add_parser("export-screen"); s.add_argument("--out", default=None); s.add_argument("--chunks", type=int, default=None); s.set_defaults(fn=cmd_export_screen)
     s = sub.add_parser("apply-screen"); s.add_argument("file"); s.set_defaults(fn=cmd_apply_screen)
-    s = sub.add_parser("export-extract"); s.set_defaults(fn=cmd_export_extract)
+    s = sub.add_parser("export-extract"); s.add_argument("--out", default=None); s.add_argument("--chunks", type=int, default=None); s.set_defaults(fn=cmd_export_extract)
     s = sub.add_parser("apply-extract"); s.add_argument("file"); s.set_defaults(fn=cmd_apply_extract)
-    s = sub.add_parser("table"); s.set_defaults(fn=cmd_table)
+    s = sub.add_parser("table"); s.add_argument("--top", type=int, default=None); s.add_argument("--out", default=None); s.set_defaults(fn=cmd_table)
 
     s = sub.add_parser("download"); s.add_argument("--top", type=int, default=15)
     s.set_defaults(fn=cmd_download)
+    s = sub.add_parser("register-pdf"); s.add_argument("paper_id", type=int)
+    s.add_argument("--pdf-path", required=True)
+    s.add_argument("--source", choices=["oa", "aa", "manual"], default="aa")
+    s.set_defaults(fn=lambda a: fetch.register_pdf(db.connect(), a.paper_id, a.pdf_path, a.source) or print(f"paper {a.paper_id} -> {a.source} ({a.pdf_path})"))
     s = sub.add_parser("set-aa"); s.add_argument("paper_id", type=int); s.add_argument(
         "--pdf-path"); s.add_argument("--error", default="")
     s.set_defaults(fn=cmd_set_aa)
@@ -494,14 +587,15 @@ def main():
         "--mode", choices=["fts", "vec", "both"], default="both")
     s.set_defaults(fn=cmd_recall)
 
-    s = sub.add_parser("export-ideas"); s.set_defaults(fn=cmd_export_ideas)
-    s = sub.add_parser("apply-ideas"); s.add_argument("file"); s.set_defaults(fn=cmd_apply_ideas)
-    s = sub.add_parser("export-novelty"); s.set_defaults(fn=cmd_export_novelty)
-    s = sub.add_parser("apply-novelty"); s.add_argument("file"); s.set_defaults(fn=cmd_apply_novelty)
+    s = sub.add_parser("export-ideas"); s.add_argument("--out", default=None); s.set_defaults(fn=cmd_export_ideas)
+    s = sub.add_parser("apply-ideas"); s.add_argument("file"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_apply_ideas)
+    s = sub.add_parser("export-novelty"); s.add_argument("--out", default=None); s.set_defaults(fn=cmd_export_novelty)
+    s = sub.add_parser("apply-novelty"); s.add_argument("file"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_apply_novelty)
 
     s = sub.add_parser("report"); s.set_defaults(fn=cmd_report)
-    s = sub.add_parser("export-bibtex"); s.add_argument("--run", type=int, default=None); s.set_defaults(fn=cmd_export_bibtex)
+    s = sub.add_parser("export-bibtex"); s.add_argument("--run", type=int, default=None); s.add_argument("--out", default=None); s.set_defaults(fn=cmd_export_bibtex)
     s = sub.add_parser("set-read"); s.add_argument("paper_id", type=int); s.add_argument("state", choices=["read", "unread"]); s.set_defaults(fn=cmd_set_read)
+    s = sub.add_parser("fts-rebuild"); s.set_defaults(fn=cmd_fts_rebuild)
     s = sub.add_parser("failures"); s.add_argument("--limit", type=int, default=20)
     s.add_argument("--component", default=None)
     s.set_defaults(fn=cmd_failures)

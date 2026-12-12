@@ -29,6 +29,9 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 # RESEARCH_DB at a shared file to reuse a corpus across projects.
 OUT_BASE = os.path.join(os.getcwd(), "research")
 DB_PATH = os.environ.get("RESEARCH_DB", os.path.join(OUT_BASE, "papers.db"))
+# realpath'd DB dir: pdf_path values are stored relative to this, so symlink
+# webs in the corpus layout don't break resolution.
+DB_DIR = os.path.dirname(os.path.realpath(DB_PATH))
 PDF_DIR = os.environ.get("RESEARCH_PDFS", os.path.join(OUT_BASE, "pdfs"))
 REPORT_DIR = os.environ.get("RESEARCH_REPORTS", OUT_BASE)
 EMB_DIM = 384  # BAAI/bge-small-en-v1.5
@@ -144,6 +147,8 @@ def connect() -> sqlite3.Connection:
     if "read" not in cols:
         conn.execute("ALTER TABLE papers ADD COLUMN read INTEGER DEFAULT 0")
         conn.commit()
+    import fetch  # circular-safe: fetch imports db lazily at module top only
+    fetch._migrate_pdf_paths(conn)
     return conn
 
 
